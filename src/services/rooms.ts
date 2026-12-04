@@ -7,6 +7,7 @@ import {
   getDocs,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -22,6 +23,8 @@ import {
 } from '../types';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const MAX_ROOM_PARTICIPANTS = 20;
+const DELETE_BATCH_CHUNK_SIZE = 15;
 
 export function normalizeRoomCode(raw: string): string {
   return raw
@@ -104,6 +107,7 @@ export async function createRoom(
       organizerUid: user.uid,
       organizerName,
       status: 'open',
+      participantCount: 0,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -257,17 +261,33 @@ export function subscribeToMyParticipantProfile(
   );
 }
 
+export async function syncLegacyRoomParticipantCount(
+  roomCode: string,
+  count: number
+): Promise<void> {
+  const code = normalizeRoomCode(roomCode);
+  const safeCount = Math.min(Math.max(0, Math.floor(count)), MAX_ROOM_PARTICIPANTS);
+  const path = `rooms/${code}`;
+  try {
+    await updateDoc(doc(db, 'rooms', code), {
+      participantCount: safeCount,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function saveMyParticipantProfile(
   roomCode: string,
-  organizerUid: string,
+  _organizerUid: string,
   user: User,
   input: {
     name: string;
     likes: string;
     restrictions: string;
     message: string;
-  },
-  isExisting: boolean
+  }
 ): Promise<void> {
   const code = normalizeRoomCode(roomCode);
   const safeName = clampString(input.name, 80);
@@ -278,36 +298,78 @@ export async function saveMyParticipantProfile(
   const safeRestrictions = clampString(input.restrictions, 400);
   const safeMessage = clampString(input.message, 600);
 
+  const roomRef = doc(db, 'rooms', code);
+  const partRef = doc(db, 'rooms', code, 'participants', user.uid);
   const path = `rooms/${code}/participants/${user.uid}`;
-  const ref = doc(db, 'rooms', code, 'participants', user.uid);
+
+  let operation: OperationType = OperationType.WRITE;
 
   try {
-    if (isExisting) {
-      await updateDoc(ref, {
-        name: safeName,
-        likes: safeLikes,
-        restrictions: safeRestrictions,
-        message: safeMessage,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        uid: user.uid,
-        organizerUid,
-        name: safeName,
-        likes: safeLikes,
-        restrictions: safeRestrictions,
-        message: safeMessage,
-        joinedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const [roomSnap, partSnap] = await Promise.all([
+        tx.get(roomRef),
+        tx.get(partRef),
+      ]);
+
+      if (!roomSnap.exists()) {
+        throw new Error('Esta sala ya no existe o fue cerrada por el organizador.');
+      }
+
+      const roomData = roomSnap.data() as RoomDoc;
+      if (roomData.status !== 'open') {
+        throw new Error('El sorteo ya fue realizado; no se pueden modificar los registros.');
+      }
+
+      if (partSnap.exists()) {
+        operation = OperationType.UPDATE;
+        tx.update(partRef, {
+          name: safeName,
+          likes: safeLikes,
+          restrictions: safeRestrictions,
+          message: safeMessage,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        operation = OperationType.CREATE;
+        const currentCount =
+          typeof roomData.participantCount === 'number' &&
+          Number.isFinite(roomData.participantCount)
+            ? roomData.participantCount
+            : 0;
+
+        if (currentCount >= MAX_ROOM_PARTICIPANTS) {
+          throw new Error(
+            `Esta sala ya alcanzó el límite máximo de ${MAX_ROOM_PARTICIPANTS} participantes.`
+          );
+        }
+
+        tx.set(partRef, {
+          uid: user.uid,
+          organizerUid: roomData.organizerUid,
+          name: safeName,
+          likes: safeLikes,
+          restrictions: safeRestrictions,
+          message: safeMessage,
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.update(roomRef, {
+          participantCount: currentCount + 1,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
-    handleFirestoreError(
-      error,
-      isExisting ? OperationType.UPDATE : OperationType.CREATE,
-      path
-    );
+    if (
+      error instanceof Error &&
+      (error.message.includes('límite máximo') ||
+        error.message.includes('ya no existe') ||
+        error.message.includes('sorteo ya fue realizado'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, operation, path);
   }
 }
 
@@ -316,9 +378,38 @@ export async function removeParticipantFromRoom(
   participantUid: string
 ): Promise<void> {
   const code = normalizeRoomCode(roomCode);
+  const roomRef = doc(db, 'rooms', code);
+  const partRef = doc(db, 'rooms', code, 'participants', participantUid);
   const path = `rooms/${code}/participants/${participantUid}`;
+
   try {
-    await deleteDoc(doc(db, 'rooms', code, 'participants', participantUid));
+    await runTransaction(db, async (tx) => {
+      const [roomSnap, partSnap] = await Promise.all([
+        tx.get(roomRef),
+        tx.get(partRef),
+      ]);
+
+      if (!partSnap.exists()) {
+        return;
+      }
+
+      tx.delete(partRef);
+
+      if (roomSnap.exists()) {
+        const roomData = roomSnap.data() as RoomDoc;
+        if (roomData.status === 'open') {
+          const prevCount =
+            typeof roomData.participantCount === 'number' &&
+            Number.isFinite(roomData.participantCount)
+              ? roomData.participantCount
+              : 1;
+          tx.update(roomRef, {
+            participantCount: Math.max(0, prevCount - 1),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -364,31 +455,49 @@ export async function closeAndDeleteRoom(
     handleFirestoreError(error, OperationType.LIST, participantsPath);
   }
 
-  const batch = writeBatch(db);
-  for (const participantId of participantIds) {
-    batch.delete(doc(db, 'rooms', code, 'participants', participantId));
-    if (roomStatus === 'drawn') {
-      batch.delete(doc(db, 'rooms', code, 'assignments', participantId));
-    }
-  }
-  batch.delete(roomRef);
-
+  // Delete the room doc first (0 rule lookups), then chunk subcollection deletes
+  // in batches <= 15 so we never exceed Firestore's 20-lookup batch limit.
   try {
-    await batch.commit();
+    await deleteDoc(roomRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, roomPath);
+  }
+
+  const refsToDelete = participantIds.flatMap((participantId) => {
+    const refs = [doc(db, 'rooms', code, 'participants', participantId)];
+    if (roomStatus === 'drawn') {
+      refs.push(doc(db, 'rooms', code, 'assignments', participantId));
+    }
+    return refs;
+  });
+
+  for (let i = 0; i < refsToDelete.length; i += DELETE_BATCH_CHUNK_SIZE) {
+    const chunk = refsToDelete.slice(i, i + DELETE_BATCH_CHUNK_SIZE);
+    const batch = writeBatch(db);
+    chunk.forEach((ref) => batch.delete(ref));
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, participantsPath);
+    }
   }
 }
 
 export async function executeRoomDraw(
   roomCode: string,
   organizerUid: string,
-  participants: RoomParticipantDoc[]
+  participants: RoomParticipantDoc[],
+  hasStoredParticipantCount = true
 ): Promise<void> {
   const n = participants.length;
   if (n < 3) {
     throw new Error(
       'Se necesitan al menos 3 participantes inscritos para ejecutar el sorteo.'
+    );
+  }
+  if (n > MAX_ROOM_PARTICIPANTS) {
+    throw new Error(
+      `Una sala admite un máximo de ${MAX_ROOM_PARTICIPANTS} participantes para ejecutar el sorteo.`
     );
   }
 
@@ -433,10 +542,19 @@ export async function executeRoomDraw(
     });
   }
 
-  batch.update(doc(db, 'rooms', code), {
-    status: 'drawn',
-    updatedAt: serverTimestamp(),
-  });
+  batch.update(
+    doc(db, 'rooms', code),
+    hasStoredParticipantCount
+      ? {
+          status: 'drawn',
+          updatedAt: serverTimestamp(),
+        }
+      : {
+          status: 'drawn',
+          participantCount: n,
+          updatedAt: serverTimestamp(),
+        }
+  );
 
   try {
     await batch.commit();

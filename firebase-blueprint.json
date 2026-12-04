@@ -51,6 +51,10 @@
           "description": "Lifecycle state of the room.",
           "enum": ["open", "drawn"]
         },
+        "participantCount": {
+          "type": "integer",
+          "description": "Current number of self-registered participants in the room (0 to 20)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -71,6 +75,7 @@
         "organizerUid",
         "organizerName",
         "status",
+        "participantCount",
         "createdAt",
         "updatedAt"
       ]

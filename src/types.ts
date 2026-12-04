@@ -38,6 +38,7 @@ export interface RoomDoc {
   organizerUid: string;
   organizerName: string;
   status: RoomStatus;
+  participantCount?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

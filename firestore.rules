@@ -38,6 +38,7 @@ service cloud.firestore {
         'organizerUid',
         'organizerName',
         'status',
+        'participantCount',
         'createdAt',
         'updatedAt'
       ])
@@ -50,6 +51,7 @@ service cloud.firestore {
         'organizerUid',
         'organizerName',
         'status',
+        'participantCount',
         'createdAt',
         'updatedAt'
       ])
@@ -61,6 +63,7 @@ service cloud.firestore {
       && data.organizerUid is string && data.organizerUid.size() >= 1 && data.organizerUid.size() <= 128
       && data.organizerName is string && data.organizerName.size() >= 1 && data.organizerName.size() <= 80
       && data.status in ['open', 'drawn']
+      && data.participantCount is int && data.participantCount >= 0 && data.participantCount <= 20
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -130,6 +133,42 @@ service cloud.firestore {
       && data.createdAt is timestamp;
     }
 
+    function isValidParticipantJoinWithRoom(roomBefore, roomAfter, incomingOrganizerUid, reqTime) {
+      return roomBefore.status == 'open'
+        && incomingOrganizerUid == roomBefore.organizerUid
+        && roomAfter.status == 'open'
+        && roomAfter.updatedAt == reqTime
+        && (
+          (roomBefore.keys().hasAll(['participantCount'])
+            && roomBefore.participantCount < 20
+            && roomAfter.participantCount == roomBefore.participantCount + 1)
+          ||
+          (!roomBefore.keys().hasAll(['participantCount'])
+            && roomAfter.participantCount == 1)
+        );
+    }
+
+    function isValidParticipantDeleteWithRoom(roomBefore, roomAfter, reqTime) {
+      return roomBefore.status == 'open'
+        && roomAfter.status == 'open'
+        && roomAfter.updatedAt == reqTime
+        && (
+          (roomBefore.keys().hasAll(['participantCount'])
+            && roomBefore.participantCount > 0
+            && roomAfter.participantCount == roomBefore.participantCount - 1)
+          ||
+          (!roomBefore.keys().hasAll(['participantCount'])
+            && roomAfter.participantCount >= 0
+            && roomAfter.participantCount <= 20)
+        );
+    }
+
+    function isAtomicRoomDraw(roomAfter, authUid, reqTime) {
+      return roomAfter.organizerUid == authUid
+        && roomAfter.status == 'drawn'
+        && roomAfter.updatedAt == reqTime;
+    }
+
     match /rooms/{roomId} {
       allow get: if isSignedIn() && isValidId(roomId);
       allow list: if isSignedIn() && existing().organizerUid == request.auth.uid;
@@ -141,6 +180,7 @@ service cloud.firestore {
         && incoming().code == roomId
         && incoming().organizerUid == request.auth.uid
         && incoming().status == 'open'
+        && incoming().participantCount == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -148,14 +188,15 @@ service cloud.firestore {
         && isEmailVerified()
         && isValidId(roomId)
         && isValidRoom(incoming())
-        && existing().organizerUid == request.auth.uid
         && existing().status == 'open'
         && incoming().organizerUid == existing().organizerUid
         && incoming().code == existing().code
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (incoming().status == 'open'
+          // Action 1: Organizer updates settings
+          (existing().organizerUid == request.auth.uid
+            && incoming().status == 'open'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'title',
               'minPrice',
@@ -163,13 +204,64 @@ service cloud.firestore {
               'exchangeDate',
               'organizerName',
               'updatedAt'
-            ]))
+            ])
+            && (!existing().keys().hasAll(['participantCount']) || incoming().participantCount == existing().participantCount))
           ||
-          (incoming().status == 'drawn'
+          // Action 2: Organizer syncs participantCount or decrements when removing a participant
+          (existing().organizerUid == request.auth.uid
+            && incoming().status == 'open'
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status',
+              'participantCount',
               'updatedAt'
             ]))
+          ||
+          // Action 3: Organizer executes draw (terminal 'drawn')
+          (existing().organizerUid == request.auth.uid
+            && incoming().status == 'drawn'
+            && (
+              (incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'updatedAt'
+              ])
+              && existing().keys().hasAll(['participantCount'])
+              && incoming().participantCount == existing().participantCount)
+              ||
+              (!existing().keys().hasAll(['participantCount'])
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status',
+                  'participantCount',
+                  'updatedAt'
+                ]))
+            ))
+          ||
+          // Action 4: Participant joins room (atomic with creating participants/{request.auth.uid})
+          (incoming().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'participantCount',
+              'updatedAt'
+            ])
+            && (
+              (existing().keys().hasAll(['participantCount'])
+                && existing().participantCount < 20
+                && incoming().participantCount == existing().participantCount + 1)
+              ||
+              (!existing().keys().hasAll(['participantCount'])
+                && incoming().participantCount == 1)
+            )
+            && !exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid)))
+          ||
+          // Action 5: Participant leaves room (atomic with deleting participants/{request.auth.uid})
+          (incoming().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'participantCount',
+              'updatedAt'
+            ])
+            && existing().keys().hasAll(['participantCount'])
+            && existing().participantCount > 0
+            && incoming().participantCount == existing().participantCount - 1
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid))
+            && !existsAfter(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid)))
         );
 
       allow delete: if isSignedIn()
@@ -202,8 +294,12 @@ service cloud.firestore {
           && incoming().joinedAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/rooms/$(roomId))
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
-          && incoming().organizerUid == get(/databases/$(database)/documents/rooms/$(roomId)).data.organizerUid;
+          && isValidParticipantJoinWithRoom(
+            get(/databases/$(database)/documents/rooms/$(roomId)).data,
+            getAfter(/databases/$(database)/documents/rooms/$(roomId)).data,
+            incoming().organizerUid,
+            request.time
+          );
 
         allow update: if isSignedIn()
           && isEmailVerified()
@@ -231,13 +327,16 @@ service cloud.firestore {
           && (
             (
               (request.auth.uid == participantUid || existing().organizerUid == request.auth.uid)
-              && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
+              && isValidParticipantDeleteWithRoom(
+                get(/databases/$(database)/documents/rooms/$(roomId)).data,
+                getAfter(/databases/$(database)/documents/rooms/$(roomId)).data,
+                request.time
+              )
             )
             ||
             (
               existing().organizerUid == request.auth.uid
-              && get(/databases/$(database)/documents/rooms/$(roomId)).data.organizerUid == request.auth.uid
-              && !existsAfter(/databases/$(database)/documents/rooms/$(roomId))
+              && !exists(/databases/$(database)/documents/rooms/$(roomId))
             )
           );
       }
@@ -260,9 +359,11 @@ service cloud.firestore {
           && incoming().giverUid == giverUid
           && incoming().giverUid != incoming().recipientUid
           && incoming().createdAt == request.time
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.organizerUid == request.auth.uid
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
-          && getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'drawn';
+          && isAtomicRoomDraw(
+            getAfter(/databases/$(database)/documents/rooms/$(roomId)).data,
+            request.auth.uid,
+            request.time
+          );
 
         allow update: if false;
 
@@ -271,8 +372,7 @@ service cloud.firestore {
           && isValidId(roomId)
           && isValidId(giverUid)
           && existing().organizerUid == request.auth.uid
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.organizerUid == request.auth.uid
-          && !existsAfter(/databases/$(database)/documents/rooms/$(roomId));
+          && !exists(/databases/$(database)/documents/rooms/$(roomId));
       }
     }
   }

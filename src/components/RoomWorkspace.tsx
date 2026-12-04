@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   User,
   getRedirectResult,
@@ -40,6 +40,7 @@ import {
   formatPrice,
 } from '../utils/exchange';
 import {
+  MAX_ROOM_PARTICIPANTS,
   buildRoomInviteUrl,
   closeAndDeleteRoom,
   createRoom,
@@ -52,6 +53,7 @@ import {
   subscribeToMyRooms,
   subscribeToRoom,
   subscribeToRoomParticipants,
+  syncLegacyRoomParticipantCount,
 } from '../services/rooms';
 
 interface RoomWorkspaceProps {
@@ -109,6 +111,8 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
   const [deletingLobbyCode, setDeletingLobbyCode] = useState<string | null>(null);
   const [confirmCloseActiveRoom, setConfirmCloseActiveRoom] = useState(false);
   const [closingActiveRoom, setClosingActiveRoom] = useState(false);
+  const [participantsLoaded, setParticipantsLoaded] = useState(false);
+  const syncedFormKeyRef = useRef<string>('');
 
   useEffect(() => {
     const normalized = initialRoomCode ? normalizeRoomCode(initialRoomCode) : null;
@@ -137,50 +141,65 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
     return () => unsubscribe();
   }, []);
 
+  const currentUserUid = user?.uid ?? null;
+  const currentUserDisplayName = user?.displayName ?? '';
+  const activeRoomOrganizerUid = room ? room.organizerUid : null;
+  const activeRoomStatus = room ? room.status : null;
+
   // Subscribe to rooms created by current user when in lobby
   useEffect(() => {
-    if (!user || activeRoomCode) return;
+    if (!currentUserUid || activeRoomCode) return;
     const unsubscribe = subscribeToMyRooms(
-      user.uid,
+      currentUserUid,
       (list) => setMyRooms(list),
       (err) => setLobbyError(err.message)
     );
     return () => unsubscribe();
-  }, [user, activeRoomCode]);
+  }, [currentUserUid, activeRoomCode]);
 
   // Subscribe to active room document
   useEffect(() => {
-    if (!user || !activeRoomCode) {
+    if (!currentUserUid || !activeRoomCode) {
       setRoom(undefined);
       setParticipants([]);
+      setParticipantsLoaded(false);
       setMyProfile(null);
       setMyAssignment(null);
+      syncedFormKeyRef.current = '';
       return;
     }
 
     setRoom(undefined);
     setRoomError(null);
+    setParticipants([]);
+    setParticipantsLoaded(false);
+    setMyProfile(null);
+    syncedFormKeyRef.current = '';
     const unsubscribe = subscribeToRoom(
       activeRoomCode,
       (docData) => setRoom(docData),
       (err) => setRoomError(err.message)
     );
     return () => unsubscribe();
-  }, [user, activeRoomCode]);
+  }, [currentUserUid, activeRoomCode]);
 
-  // Subscribe to participant list (if organizer) and own profile
+  // Subscribe to participant list (if organizer) and own profile using primitive deps
+  // so updates to room.participantCount do not tear down active listeners.
   useEffect(() => {
-    if (!user || !activeRoomCode || !room) return;
+    if (!currentUserUid || !activeRoomCode || !activeRoomOrganizerUid) return;
 
     const unsubs: (() => void)[] = [];
-    const isOrg = room.organizerUid === user.uid;
+    const isOrg = activeRoomOrganizerUid === currentUserUid;
 
     if (isOrg) {
       unsubs.push(
         subscribeToRoomParticipants(
           activeRoomCode,
-          room.organizerUid,
-          (list) => setParticipants(list),
+          activeRoomOrganizerUid,
+          (list) => {
+            setParticipants(list);
+            setParticipantsLoaded(true);
+          },
           (err) => setRoomError(err.message)
         )
       );
@@ -189,7 +208,7 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
     unsubs.push(
       subscribeToMyParticipantProfile(
         activeRoomCode,
-        user.uid,
+        currentUserUid,
         (profile) => setMyProfile(profile),
         (err) => setRoomError(err.message)
       )
@@ -198,38 +217,73 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [user, activeRoomCode, room]);
+  }, [currentUserUid, activeRoomCode, activeRoomOrganizerUid]);
+
+  // Sync legacy rooms created before participantCount existed
+  useEffect(() => {
+    if (
+      !currentUserUid ||
+      !activeRoomCode ||
+      !room ||
+      room.organizerUid !== currentUserUid ||
+      room.status !== 'open' ||
+      !participantsLoaded
+    ) {
+      return;
+    }
+    if (
+      typeof room.participantCount !== 'number' ||
+      room.participantCount !== participants.length
+    ) {
+      if (participants.length <= MAX_ROOM_PARTICIPANTS) {
+        void syncLegacyRoomParticipantCount(activeRoomCode, participants.length).catch(() => {
+          // Ignore background sync failures
+        });
+      }
+    }
+  }, [
+    currentUserUid,
+    activeRoomCode,
+    room,
+    participants.length,
+    participantsLoaded,
+  ]);
 
   // Subscribe to own assignment once room is drawn
   useEffect(() => {
-    if (!user || !activeRoomCode || !room || room.status !== 'drawn') {
+    if (!currentUserUid || !activeRoomCode || activeRoomStatus !== 'drawn') {
       setMyAssignment(null);
       return;
     }
 
     const unsubscribe = subscribeToMyAssignment(
       activeRoomCode,
-      user.uid,
+      currentUserUid,
       (assignment) => setMyAssignment(assignment),
       (err) => setRoomError(err.message)
     );
     return () => unsubscribe();
-  }, [user, activeRoomCode, room]);
+  }, [currentUserUid, activeRoomCode, activeRoomStatus]);
 
-  // Sync self-registration form fields when profile loads or user changes
+  // Sync self-registration form fields when profile loads or room/user changes
   useEffect(() => {
+    if (!currentUserUid || !activeRoomCode) return;
+    const syncKey = `${activeRoomCode}:${currentUserUid}:${myProfile ? 'profile' : 'empty'}`;
+    if (syncedFormKeyRef.current === syncKey) return;
+    syncedFormKeyRef.current = syncKey;
+
     if (myProfile) {
       setRegName(myProfile.name);
       setRegLikes(myProfile.likes);
       setRegRestrictions(myProfile.restrictions);
       setRegMessage(myProfile.message);
-    } else if (user) {
-      setRegName(user.displayName?.trim() || '');
+    } else {
+      setRegName(currentUserDisplayName.trim());
       setRegLikes('');
       setRegRestrictions('');
       setRegMessage('');
     }
-  }, [myProfile, user, activeRoomCode]);
+  }, [myProfile, currentUserUid, currentUserDisplayName, activeRoomCode]);
 
   const handleSignIn = async () => {
     setAuthError(null);
@@ -360,6 +414,20 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
       return;
     }
 
+    const currentCount =
+      room.organizerUid === user.uid && participantsLoaded
+        ? participants.length
+        : typeof room.participantCount === 'number'
+          ? room.participantCount
+          : 0;
+
+    if (!myProfile && currentCount >= MAX_ROOM_PARTICIPANTS) {
+      setProfileError(
+        `Esta sala ya alcanzó el límite máximo de ${MAX_ROOM_PARTICIPANTS} participantes.`
+      );
+      return;
+    }
+
     setSavingProfile(true);
     try {
       await saveMyParticipantProfile(
@@ -371,8 +439,7 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
           likes: regLikes,
           restrictions: regRestrictions,
           message: regMessage,
-        },
-        Boolean(myProfile)
+        }
       );
       setProfileSavedNotice(true);
       setTimeout(() => setProfileSavedNotice(false), 3000);
@@ -389,7 +456,19 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
     if (!activeRoomCode) return;
     setDrawError(null);
     setProfileError(null);
-    await removeParticipantFromRoom(activeRoomCode, participantUid);
+    try {
+      await removeParticipantFromRoom(activeRoomCode, participantUid);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'No se pudo quitar al participante de la sala.';
+      if (user && participantUid === user.uid) {
+        setProfileError(msg);
+      } else {
+        setDrawError(msg);
+      }
+    }
   };
 
   const handleExecuteDraw = async () => {
@@ -399,10 +478,21 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
       setDrawError('Se necesitan al menos 3 participantes inscritos para realizar el sorteo.');
       return;
     }
+    if (participants.length > MAX_ROOM_PARTICIPANTS) {
+      setDrawError(
+        `Una sala admite un máximo de ${MAX_ROOM_PARTICIPANTS} participantes para ejecutar el sorteo.`
+      );
+      return;
+    }
 
     setDrawing(true);
     try {
-      await executeRoomDraw(activeRoomCode, room.organizerUid, participants);
+      await executeRoomDraw(
+        activeRoomCode,
+        room.organizerUid,
+        participants,
+        typeof room.participantCount === 'number'
+      );
     } catch (err) {
       setDrawError(
         err instanceof Error ? err.message : 'No se pudo ejecutar el sorteo.'
@@ -771,6 +861,9 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
                             </p>
                             <p className="text-xs text-[#6E685F] dark:text-[#A39B8F] font-mono">
                               {item.code} · {item.status === 'open' ? 'Abierta' : 'Sorteada'}
+                              {typeof item.participantCount === 'number'
+                                ? ` · ${item.participantCount}/${MAX_ROOM_PARTICIPANTS}`
+                                : ''}
                             </p>
                           </button>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -872,6 +965,14 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
   const formattedDate = formatExchangeDate(room.exchangeDate);
   const formattedPrice = formatPrice(room.minPrice, room.currency);
   const inviteUrl = buildRoomInviteUrl(room.code);
+  const roomParticipantCount =
+    isOrganizer && participantsLoaded
+      ? participants.length
+      : typeof room.participantCount === 'number'
+        ? room.participantCount
+        : null;
+  const isRoomFull =
+    roomParticipantCount !== null && roomParticipantCount >= MAX_ROOM_PARTICIPANTS;
 
   return (
     <div className="space-y-8">
@@ -885,6 +986,14 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
               <span>
                 {room.status === 'open' ? 'Inscripciones abiertas' : 'Sorteo completado'}
               </span>
+              {roomParticipantCount !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    {roomParticipantCount}/{MAX_ROOM_PARTICIPANTS} personas
+                  </span>
+                </>
+              )}
             </div>
             <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#1A1816] dark:text-[#F3EFE7]">
               {room.title}
@@ -1021,7 +1130,8 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
                   Participantes inscritos
                 </h2>
                 <p className="text-xs text-[#6E685F] dark:text-[#A39B8F] tabular-nums">
-                  {participants.length} {participants.length === 1 ? 'persona registrada' : 'personas registradas'} en vivo
+                  {participants.length} de {MAX_ROOM_PARTICIPANTS}{' '}
+                  {participants.length === 1 ? 'persona registrada' : 'personas registradas'} en vivo
                 </p>
               </div>
               <Users className="w-5 h-5 text-[#1B4332] dark:text-[#84D2AA]" aria-hidden="true" />
@@ -1086,12 +1196,21 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
               </div>
             )}
 
-            {room.status === 'open' ? (
+              {room.status === 'open' ? (
               <div className="pt-2 space-y-2">
+                {participants.length >= MAX_ROOM_PARTICIPANTS && (
+                  <p className="text-xs font-medium text-[#1B4332] dark:text-[#84D2AA] bg-[#1B4332]/8 dark:bg-[#74C69D]/12 border border-[#1B4332]/20 dark:border-[#74C69D]/25 rounded-xl px-3.5 py-2.5 text-center">
+                    La sala alcanzó el límite máximo de {MAX_ROOM_PARTICIPANTS} participantes.
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={handleExecuteDraw}
-                  disabled={drawing || participants.length < 3}
+                  disabled={
+                    drawing ||
+                    participants.length < 3 ||
+                    participants.length > MAX_ROOM_PARTICIPANTS
+                  }
                   className="w-full min-h-[48px] px-5 py-3 bg-[#1B4332] hover:bg-[#143326] dark:bg-[#2D6A4F] dark:hover:bg-[#38805F] disabled:opacity-45 text-white font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   <Shuffle className="w-4 h-4" aria-hidden="true" />
@@ -1102,7 +1221,7 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
                   </span>
                 </button>
                 <p className="text-xs text-[#6E685F] dark:text-[#A39B8F] text-center">
-                  Se requieren al menos 3 personas inscritas. Nadie se asignará a sí mismo.
+                  Mínimo 3 y máximo {MAX_ROOM_PARTICIPANTS} personas inscritas. Nadie se asignará a sí mismo.
                 </p>
               </div>
             ) : (
@@ -1125,6 +1244,19 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
           }
         >
           {room.status === 'open' ? (
+            !myProfile && isRoomFull ? (
+              <div className="bg-white dark:bg-[#1C1A17] border border-[#E4DFD5] dark:border-[#2E2A24] rounded-2xl p-6 sm:p-8 text-center space-y-3">
+                <div className="w-11 h-11 rounded-2xl bg-[#9B2226]/10 dark:bg-[#9B2226]/20 text-[#9B2226] dark:text-[#F28B82] flex items-center justify-center mx-auto">
+                  <Users className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <h2 className="font-display text-xl font-semibold text-[#1A1816] dark:text-[#F3EFE7]">
+                  Sala llena ({MAX_ROOM_PARTICIPANTS}/{MAX_ROOM_PARTICIPANTS} participantes)
+                </h2>
+                <p className="text-sm text-[#57524A] dark:text-[#B5ADA1] leading-relaxed">
+                  Esta sala ya alcanzó el límite máximo de {MAX_ROOM_PARTICIPANTS} personas inscritas. Pídele al organizador que libere un lugar o cree una nueva sala.
+                </p>
+              </div>
+            ) : (
             <form
               onSubmit={handleSaveProfile}
               noValidate
@@ -1264,6 +1396,7 @@ export const RoomWorkspace: React.FC<RoomWorkspaceProps> = ({
                 )}
               </div>
             </form>
+            )
           ) : myAssignment ? (
             <div className="bg-white dark:bg-[#1C1A17] border border-[#E4DFD5] dark:border-[#2E2A24] rounded-3xl p-6 sm:p-8 space-y-6">
               <div className="flex items-start justify-between gap-4 pb-5 border-b border-[#EFECE6] dark:border-[#2A2621]">
